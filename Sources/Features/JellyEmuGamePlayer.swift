@@ -2,6 +2,12 @@ import Foundation
 import SwiftUI
 import WebKit
 
+private enum JellyEmuLoadState: Equatable {
+    case loading
+    case loaded
+    case failed(String)
+}
+
 /// JellyEmu is a Jellyfin server plugin rather than an embeddable iOS emulator
 /// framework. This view hosts its EmulatorJS player route inside the native app.
 struct JellyEmuGamePlayer: View {
@@ -11,12 +17,54 @@ struct JellyEmuGamePlayer: View {
     @State private var sessionEnded = false
     @State private var showingForceClose = false
     @State private var closeTimeoutTask: Task<Void, Never>?
+    @State private var loadState: JellyEmuLoadState = .loading
+    @State private var reloadToken = 0
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Color.black.ignoresSafeArea()
-            JellyEmuWebView(configuration: configuration, closeRequested: $isClosing, sessionEnded: $sessionEnded)
+            JellyEmuWebView(
+                configuration: configuration,
+                closeRequested: $isClosing,
+                sessionEnded: $sessionEnded,
+                loadState: $loadState,
+                reloadToken: reloadToken
+            )
                 .ignoresSafeArea()
+            if case .loading = loadState {
+                VStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text("Connecting to JellyEmu…")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                }
+                .padding(18)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+            } else if case .failed(let message) = loadState {
+                VStack(spacing: 12) {
+                    Image(systemName: "wifi.exclamationmark").font(.system(size: 25, weight: .semibold))
+                    Text("Couldn’t open game")
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                    Text(message)
+                        .font(.system(size: 12, design: .rounded))
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.white.opacity(0.78))
+                    Button("Try again") {
+                        loadState = .loading
+                        reloadToken += 1
+                    }
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .buttonStyle(.borderedProminent)
+                    .tint(MediaPalette.accent)
+                }
+                .foregroundStyle(.white)
+                .padding(18)
+                .frame(maxWidth: 320)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
             Button(action: closePlayer) {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .bold))
@@ -82,9 +130,12 @@ private struct JellyEmuWebView: UIViewRepresentable {
     let configuration: JellyEmuGameConfiguration
     @Binding var closeRequested: Bool
     @Binding var sessionEnded: Bool
+    @Binding var loadState: JellyEmuLoadState
+    let reloadToken: Int
 
     func makeUIView(context: Context) -> WKWebView {
         context.coordinator.onSessionEnded = { sessionEnded = true }
+        context.coordinator.onLoadStateChange = { loadState = $0 }
         context.coordinator.allowedOrigin = jellyEmuOrigin(configuration.playURL)
         let contentController = WKUserContentController()
         let tokenLiteral = (try? JSONSerialization.data(
@@ -109,6 +160,7 @@ private struct JellyEmuWebView: UIViewRepresentable {
         webConfiguration.allowsInlineMediaPlayback = true
         webConfiguration.mediaTypesRequiringUserActionForPlayback = []
         let webView = WKWebView(frame: .zero, configuration: webConfiguration)
+        webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .black
         webView.scrollView.backgroundColor = .black
@@ -117,6 +169,12 @@ private struct JellyEmuWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.onSessionEnded = { sessionEnded = true }
+        context.coordinator.onLoadStateChange = { loadState = $0 }
+        if context.coordinator.lastReloadToken != reloadToken {
+            context.coordinator.lastReloadToken = reloadToken
+            uiView.load(URLRequest(url: configuration.playURL))
+        }
         guard closeRequested, !context.coordinator.didRequestExit else { return }
         context.coordinator.didRequestExit = true
         uiView.evaluateJavaScript("document.getElementById('je-exit-btn')?.click();")
@@ -125,9 +183,11 @@ private struct JellyEmuWebView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     @MainActor
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var didRequestExit = false
         var allowedOrigin: String?
+        var lastReloadToken = 0
+        var onLoadStateChange: ((JellyEmuLoadState) -> Void)?
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard let allowedOrigin,
@@ -140,6 +200,43 @@ private struct JellyEmuWebView: UIViewRepresentable {
         }
 
         var onSessionEnded: (() -> Void)?
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            onLoadStateChange?(.loading)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            onLoadStateChange?(.loaded)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            guard navigationResponse.isForMainFrame,
+                  let response = navigationResponse.response as? HTTPURLResponse,
+                  response.statusCode >= 400 else {
+                decisionHandler(.allow)
+                return
+            }
+            onLoadStateChange?(.failed("The JellyEmu server returned HTTP \(response.statusCode). Check that the plugin is available, then try again."))
+            decisionHandler(.cancel)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            guard (error as NSError).code != NSURLErrorCancelled else { return }
+            onLoadStateChange?(.failed(error.localizedDescription))
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard (error as NSError).code != NSURLErrorCancelled else { return }
+            onLoadStateChange?(.failed(error.localizedDescription))
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            onLoadStateChange?(.failed("The game player stopped unexpectedly. Try loading it again."))
+        }
     }
 }
 

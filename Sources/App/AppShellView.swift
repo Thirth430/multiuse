@@ -64,6 +64,8 @@ struct AppShellView: View {
     @AppStorage("home.showLocalContinue") private var showLocalContinue = true
     @AppStorage("home.showServerContinue") private var showServerContinue = true
     @AppStorage("home.showRecentlyAdded") private var showRecentlyAdded = true
+    @AppStorage("home.showRecentActivity") private var showRecentActivity = true
+    @AppStorage("appearance.accentTheme") private var accentTheme = MediaAccentTheme.ocean.rawValue
     private let progressTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -83,6 +85,7 @@ struct AppShellView: View {
                 tabBar
             }
         }
+        .tint(MediaAccentTheme(rawValue: accentTheme)?.color ?? MediaAccentTheme.ocean.color)
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: LocalMediaImporter.allowedContentTypes, allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
@@ -213,7 +216,7 @@ struct AppShellView: View {
                 Text("One library for all the ways you unwind.").font(.system(size: 13, design: .rounded)).foregroundStyle(MediaPalette.muted)
             }
             if let current = playback.currentItem { continueCard(current) }
-            else if let recent = items.filter({ $0.lastOpenedAt != nil }).max(by: {
+            else if showRecentActivity, let recent = items.filter({ $0.lastOpenedAt != nil }).max(by: {
                 ($0.lastOpenedAt ?? .distantPast) < ($1.lastOpenedAt ?? .distantPast)
             }) { recentCard(recent) }
 
@@ -262,6 +265,26 @@ struct AppShellView: View {
                 }
             }
 
+            if showRecentActivity && !recentLocalItems.isEmpty {
+                VStack(alignment: .leading, spacing: 13) {
+                    Text("Recently played or read")
+                        .font(.system(size: 17, weight: .bold, design: .rounded)).foregroundStyle(.white)
+                    ForEach(recentLocalItems.prefix(5), id: \.id) { item in
+                        MediaRow(item: item) { open(item) }
+                    }
+                }
+            }
+
+            if showRecentActivity && !recentServerActivityItems.isEmpty {
+                VStack(alignment: .leading, spacing: 13) {
+                    Text("Recently played or read on Jellyfin")
+                        .font(.system(size: 17, weight: .bold, design: .rounded)).foregroundStyle(.white)
+                    ForEach(recentServerActivityItems.prefix(5)) { item in
+                        JellyfinEntryRow(item: item) { selectedHomeServerEntry = item }
+                    }
+                }
+            }
+
             if items.isEmpty { emptyLibrary }
             else if showRecentlyAdded {
                 VStack(alignment: .leading, spacing: 13) {
@@ -280,6 +303,25 @@ struct AppShellView: View {
                 }
             }
         }
+    }
+
+    private var recentLocalItems: [MediaLibraryRecord] {
+        items.filter { $0.lastOpenedAt != nil }
+            .sorted { ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast) }
+    }
+
+    private var recentServerActivityItems: [JellyfinLibraryEntry] {
+        guard jellyfin.isConnected else { return [] }
+        return jellyfin.entries
+            .filter { item in
+                guard !item.isAlbum, !item.isArtist, !item.isPlaylist, !item.isCollection else { return false }
+                return item.kind == .book ? item.lastReadAt != nil : item.lastPlayedAt != nil
+            }
+            .sorted { serverActivityDate(for: $0) > serverActivityDate(for: $1) }
+    }
+
+    private func serverActivityDate(for item: JellyfinLibraryEntry) -> Date {
+        item.kind == .book ? item.lastReadAt ?? .distantPast : item.lastPlayedAt ?? .distantPast
     }
 
     private var continueItems: [MediaLibraryRecord] {
@@ -302,16 +344,24 @@ struct AppShellView: View {
     private var continueServerItems: [JellyfinLibraryEntry] {
         guard jellyfin.isConnected else { return [] }
         return jellyfin.entries.filter { item in
+            if item.kind == .book {
+                return item.readingProgression > 0 && item.readingProgression < 0.99
+            }
             guard (item.kind == .music || item.kind == .video), item.isPlayable, item.resumeSeconds > 15 else { return false }
             return item.durationSeconds <= 0 || item.resumeSeconds < item.durationSeconds - 15
         }
-        .sorted { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) }
+        .sorted { serverContinueDate(for: $0) > serverContinueDate(for: $1) }
+    }
+
+    private func serverContinueDate(for item: JellyfinLibraryEntry) -> Date {
+        if item.kind == .book { return item.lastReadAt ?? item.dateAdded ?? .distantPast }
+        return item.lastPlayedAt ?? .distantPast
     }
 
     private var recentServerItems: [JellyfinLibraryEntry] {
         guard jellyfin.isConnected else { return [] }
         return jellyfin.entries
-            .filter { $0.dateAdded != nil && !$0.isAlbum && !$0.isArtist && !$0.isPlaylist }
+            .filter { $0.dateAdded != nil && !$0.isAlbum && !$0.isArtist && !$0.isPlaylist && !$0.isCollection }
             .sorted { ($0.dateAdded ?? .distantPast) > ($1.dateAdded ?? .distantPast) }
     }
 
@@ -495,6 +545,8 @@ struct AppShellView: View {
                         .background(musicBrowseMode == mode ? MediaPalette.accent : MediaPalette.surface, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(mode.title)
+                .accessibilityAddTraits(musicBrowseMode == mode ? .isSelected : [])
             }
         }
         .padding(4).background(MediaPalette.surface.opacity(0.62), in: Capsule())
@@ -616,7 +668,7 @@ struct AppShellView: View {
     private var emptyLibrary: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Bring something in").font(.system(size: 17, weight: .bold, design: .rounded)).foregroundStyle(.white)
-            Text("Import music, movies, EPUBs, or CBZ comics. Files are copied into this app’s private library.")
+            Text("Import music, movies, EPUB books, and CBZ or CBR comics. Files are copied into this app’s private library.")
                 .font(.system(size: 12, design: .rounded)).foregroundStyle(MediaPalette.muted)
             Button { showingImporter = true } label: {
                 Label("Choose files", systemImage: "folder.badge.plus").font(.system(size: 13, weight: .semibold, design: .rounded))
@@ -655,7 +707,7 @@ struct AppShellView: View {
         switch kind {
         case .music: "Import audio files to build your local music library."
         case .video: "Import MP4, M4V, or MOV files to watch them here."
-        case .book: "Open EPUB books and CBZ comics with Readium. CBR is not supported by the inspected Readium source."
+        case .book: "Open EPUB books and CBZ or CBR comics with the shared reader."
         case .game: "Import supported ROM files to build a local catalog. Core-based emulation is not available yet."
         case nil: "Import local media or connect a server from Settings."
         }
@@ -731,6 +783,8 @@ struct AppShellView: View {
                     .frame(maxWidth: .infinity).padding(.vertical, 9).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(tab.title)
+                .accessibilityAddTraits(section == tab ? .isSelected : [])
             }
         }
         .background(.ultraThinMaterial)
@@ -746,6 +800,8 @@ struct AppShellView: View {
                 .background(isSelected ? MediaPalette.accent : MediaPalette.surface, in: Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func open(_ item: MediaLibraryRecord) { selectedItem = item; showingDetail = true }
@@ -804,14 +860,27 @@ private struct ContinueMediaRow: View {
 }
 private struct SettingsSheet: View {
     @Environment(JellyfinProvider.self) private var jellyfin
+    @Environment(PlaybackCoordinator.self) private var playback
     @AppStorage("library.sortOrder") private var librarySortOrder = LibrarySortMode.recentlyAdded.rawValue
     @AppStorage("home.showLocalContinue") private var showLocalContinue = true
     @AppStorage("home.showServerContinue") private var showServerContinue = true
     @AppStorage("home.showRecentlyAdded") private var showRecentlyAdded = true
+    @AppStorage("home.showRecentActivity") private var showRecentActivity = true
+    @AppStorage("appearance.accentTheme") private var accentTheme = MediaAccentTheme.ocean.rawValue
 
     var body: some View {
         NavigationStack {
             List {
+                Section("Appearance") {
+                    Picker("Accent palette", selection: $accentTheme) {
+                        ForEach(MediaAccentTheme.allCases) { theme in
+                            Label(theme.title, systemImage: theme.symbol).tag(theme.rawValue)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    Text("The accent color is shared across all media sections and players.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section("Library") {
                     Label("Local files", systemImage: "folder")
                     Picker("Sort libraries by", selection: $librarySortOrder) {
@@ -823,6 +892,7 @@ private struct SettingsSheet: View {
                 Section("Home screen") {
                     Toggle("Continue on this device", isOn: $showLocalContinue)
                     Toggle("Continue on Jellyfin", isOn: $showServerContinue)
+                    Toggle("Recently played or read", isOn: $showRecentActivity)
                     Toggle("Recently added", isOn: $showRecentlyAdded)
                 }
                 Section("Jellyfin server") {
@@ -840,7 +910,10 @@ private struct SettingsSheet: View {
                         }
                         .disabled(jellyfin.isLoading)
                         Button("Disconnect server", role: .destructive) {
-                            Task { await jellyfin.disconnect() }
+                            Task {
+                                await playback.stopServerPlaybackBeforeDisconnect()
+                                await jellyfin.disconnect()
+                            }
                         }
                     } else {
                         TextField("https://your-jellyfin-server", text: Binding(
@@ -876,9 +949,16 @@ private struct SettingsSheet: View {
                     Text("Format coverage, background behavior, subtitle selection, and remote controls need device verification.").font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Reading and games") {
-                    Label("EPUB and CBZ reading use Readium. Game runtime is not connected yet.", systemImage: "book.closed")
+                    Label("EPUB, CBZ, and CBR use the shared reader. Game runtime is not connected yet.", systemImage: "book.closed")
                     Text("The Fast Serif reading option is included from Fast-Font.").font(.caption).foregroundStyle(.secondary)
-                    Text("EPUB and CBZ can be imported. CBR is not supported by the inspected Readium source.").font(.caption).foregroundStyle(.secondary)
+                    Text("EPUB and CBZ use Readium. CBR is read through the pinned UnrarKit extractor.").font(.caption).foregroundStyle(.secondary)
+                }
+                Section("About") {
+                    NavigationLink {
+                        ThirdPartyNoticesView()
+                    } label: {
+                        Label("Open-source notices", systemImage: "doc.text.magnifyingglass")
+                    }
                 }
             }
             .scrollContentBackground(.hidden).background(MediaPalette.background)

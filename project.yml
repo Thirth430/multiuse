@@ -15,6 +15,9 @@ packages:
   Readium:
     url: https://github.com/readium/swift-toolkit.git
     revision: e20d5cfc847c2cfa02aaf7be409848b504bd46ca
+  UnrarKit:
+    url: https://github.com/abbeycode/UnrarKit.git
+    revision: 20b280e062395b559097e734d3af3500e5b78da9
 targets:
   UnifiedMedia:
     type: application
@@ -28,6 +31,8 @@ targets:
       - Sources/Resources/ThirdPartyLicenses/Fast-Font-MIT.txt
       - Sources/Resources/ThirdPartyLicenses/Jellyfin-Swift-SDK-MPL-2.0.txt
       - Sources/Resources/ThirdPartyLicenses/Readium-BSD-3-Clause.txt
+      - Sources/Resources/ThirdPartyLicenses/UnrarKit-BSD-2-Clause.txt
+      - Sources/Resources/ThirdPartyLicenses/UnRAR-Extraction-License.txt
     dependencies:
       - package: Jellyfin
         product: JellyfinAPI
@@ -37,6 +42,8 @@ targets:
         product: ReadiumStreamer
       - package: Readium
         product: ReadiumNavigator
+      - package: UnrarKit
+        product: UnrarKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.unifiedmedia.ios
@@ -51,6 +58,8 @@ targets:
       - Tests
     dependencies:
       - target: UnifiedMedia
+      - package: Jellyfin
+        product: JellyfinAPI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.unifiedmedia.ios.tests

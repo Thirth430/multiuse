@@ -74,4 +74,28 @@ final class LocalMediaImporterTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: game.localURL.path))
         try? FileManager.default.removeItem(at: game.localURL)
     }
+
+    func testImportsCBRFileAsAComicBook() async throws {
+        let container = try ModelContainer(
+            for: MediaLibraryRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let sourceDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sourceDirectory) }
+
+        let source = sourceDirectory.appendingPathComponent("Example Comic.cbr")
+        try Data("fixture archive bytes".utf8).write(to: source)
+
+        let summary = await LocalMediaImporter.importFiles([source], into: container.mainContext)
+        let items = try container.mainContext.fetch(FetchDescriptor<MediaLibraryRecord>())
+
+        XCTAssertEqual(summary.importedCount, 1, "Import failures: \(summary.failures)")
+        XCTAssertEqual(items.count, 1)
+        guard let comic = items.first else { return }
+        XCTAssertEqual(comic.kind, MediaKind.book)
+        XCTAssertEqual(comic.fileExtension, "cbr")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: comic.localURL.path))
+        try? FileManager.default.removeItem(at: comic.localURL)
+    }
 }

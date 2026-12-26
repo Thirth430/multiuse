@@ -80,7 +80,7 @@ struct MediaDetailSheet: View {
                 .padding(14).background(MediaPalette.surface, in: RoundedRectangle(cornerRadius: 15))
             } else if item.kind == .book {
                 Button { showingReader = true } label: {
-                    Label(item.fileExtension == "cbz" ? "Read comic" : "Read book", systemImage: "book.open.fill")
+                    Label(["cbz", "cbr"].contains(item.fileExtension) ? "Read comic" : "Read book", systemImage: "book.open.fill")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                         .foregroundStyle(MediaPalette.background)
                         .frame(maxWidth: .infinity).padding(14).background(MediaPalette.accent, in: Capsule())
@@ -123,7 +123,6 @@ struct MediaDetailSheet: View {
         }
         .sheet(isPresented: $showingReader) {
             ReadiumBookReader(item: item)
-                .preferredColorScheme(.light)
         }
     }
 

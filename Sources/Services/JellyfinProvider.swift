@@ -12,15 +12,33 @@ struct JellyfinLibraryEntry: Identifiable, Equatable {
     let isAlbum: Bool
     let isArtist: Bool
     let isPlaylist: Bool
+    let isCollection: Bool
     let gameSystem: String?
+    let container: String?
+    let pathExtension: String?
     let overview: String
     let durationSeconds: Double
     let resumeSeconds: Double
+    var readingProgression: Double
+    var lastReadAt: Date?
     let lastPlayedAt: Date?
     let dateAdded: Date?
     var isFavorite: Bool
     let isPlayable: Bool
     let imageURL: URL?
+
+    var readableBookExtension: String? {
+        guard kind == .book else { return nil }
+        let metadata = [pathExtension, container].compactMap { $0?.lowercased() }
+        for value in metadata {
+            if let supportedExtension = value.split(separator: ",")
+                .map({ String($0).trimmingCharacters(in: .whitespacesAndNewlines) })
+                .first(where: { ["epub", "cbz", "cbr", "rar"].contains($0) }) {
+                return supportedExtension == "rar" ? "cbr" : supportedExtension
+            }
+        }
+        return nil
+    }
 }
 
 struct JellyEmuGameConfiguration: Sendable {
@@ -37,6 +55,14 @@ struct JellyfinPlaybackSession: Sendable {
     let streamURL: URL
 }
 
+struct JellyfinCachedBook: Identifiable {
+    let item: MediaLibraryRecord
+    let fileURL: URL
+    let persistenceKey: String
+
+    var id: String { item.id }
+}
+
 @MainActor
 @Observable
 final class JellyfinProvider {
@@ -48,14 +74,17 @@ final class JellyfinProvider {
     private(set) var isLoading = false
     private(set) var errorMessage: String?
     private(set) var favoriteUpdatingIDs: Set<String> = []
+    private(set) var bookDownloadIDs: Set<String> = []
+    private(set) var artworkCachePartition = "signed-out"
 
     @ObservationIgnored private var client: JellyfinClient?
     @ObservationIgnored private var userID: String?
     @ObservationIgnored private var accessToken: String?
     @ObservationIgnored private let credentialStore = JellyfinCredentialStore()
+    @ObservationIgnored private var libraryRefreshGeneration = 0
+    @ObservationIgnored private var loadingOperationIDs = Set<UUID>()
 
     var isConnected: Bool { client != nil }
-
     func restoreConnection() async {
         guard !isConnected else { return }
         guard let credentials = credentialStore.load() else { return }
@@ -63,6 +92,7 @@ final class JellyfinProvider {
         username = credentials.username
         userID = credentials.userID
         accessToken = credentials.accessToken
+        artworkCachePartition = "\(credentials.serverURL)|\(credentials.userID)"
         client = makeClient(urlString: credentials.serverURL, token: credentials.accessToken)
         connectedServerName = URL(string: credentials.serverURL)?.host
         await refreshLibrary()
@@ -74,13 +104,14 @@ final class JellyfinProvider {
             errorMessage = "Enter a valid Jellyfin server URL, including http:// or https://."
             return
         }
+        serverAddress = url.absoluteString
         guard !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !password.isEmpty else {
             errorMessage = "Enter your Jellyfin username and password."
             return
         }
 
-        isLoading = true
-        defer { isLoading = false }
+        let loadingOperationID = beginLoadingOperation()
+        defer { endLoadingOperation(loadingOperationID) }
         do {
             let client = makeClient(url: url, token: nil)
             let authentication = try await client.signIn(
@@ -102,6 +133,7 @@ final class JellyfinProvider {
             self.client = client
             self.userID = userID
             self.accessToken = token
+            artworkCachePartition = "\(url.absoluteString)|\(userID)"
             self.connectedServerName = authentication.user?.serverName ?? url.host
             self.password = ""
             await refreshLibrary()
@@ -112,22 +144,25 @@ final class JellyfinProvider {
 
     func refreshLibrary() async {
         guard let client, let userID else { return }
-        isLoading = true
+        libraryRefreshGeneration += 1
+        let requestGeneration = libraryRefreshGeneration
+        let loadingOperationID = beginLoadingOperation()
         errorMessage = nil
-        defer { isLoading = false }
+        defer { endLoadingOperation(loadingOperationID) }
 
         do {
             let pageSize = 200
             var startIndex = 0
             var serverItems: [BaseItemDto] = []
+            var seenItemIDs = Set<String>()
             while true {
                 let parameters = Paths.GetItemsParameters(
                     userID: userID,
                     startIndex: startIndex,
                     limit: pageSize,
                     isRecursive: true,
-                    fields: [.tags],
-                    includeItemTypes: [.audio, .audioBook, .book, .episode, .movie, .musicAlbum, .musicArtist, .playlist, .video],
+                    fields: [.tags, .path],
+                    includeItemTypes: [.audio, .audioBook, .book, .boxSet, .episode, .movie, .musicAlbum, .musicArtist, .playlist, .video],
                     enableUserData: true,
                     imageTypeLimit: 1,
                     enableImageTypes: [.primary],
@@ -135,50 +170,114 @@ final class JellyfinProvider {
                     enableImages: true
                 )
                 let response = try await client.send(Paths.getItems(parameters: parameters))
+                guard requestGeneration == libraryRefreshGeneration, !Task.isCancelled else { return }
                 let page = response.value.items ?? []
-                serverItems.append(contentsOf: page)
+                let previousItemCount = serverItems.count
+                for item in page {
+                    if let id = item.id, seenItemIDs.insert(id).inserted {
+                        serverItems.append(item)
+                    }
+                }
                 startIndex += page.count
+
+                // Some reverse proxies ignore StartIndex and repeat the first full page.
+                // Stop when the response contains no new identified items instead of looping forever.
+                guard serverItems.count > previousItemCount else { break }
 
                 guard page.count == pageSize,
                       response.value.totalRecordCount.map({ startIndex < $0 }) ?? true else { break }
             }
 
-            entries = serverItems.compactMap { item in
-                guard let id = item.id, let title = item.name, let kind = mediaKind(for: item) else { return nil }
-                let creator = item.albumArtist
-                    ?? item.artists?.joined(separator: ", ")
-                    ?? item.seriesName
-                    ?? item.album
-                    ?? ""
-                let gameSystem = kind == .game
-                    ? item.tags?.first { $0.caseInsensitiveCompare("JellyEmu") != .orderedSame }
-                    : nil
-                return JellyfinLibraryEntry(
-                    id: id,
-                    title: title,
-                    creator: creator,
-                    kind: kind,
-                    isAlbum: item.type == .musicAlbum,
-                    isArtist: item.type == .musicArtist,
-                    isPlaylist: item.type == .playlist,
-                    gameSystem: gameSystem,
-                    overview: item.overview ?? "",
-                    durationSeconds: Double(item.runTimeTicks ?? 0) / 10_000_000,
-                    resumeSeconds: Double(item.userData?.playbackPositionTicks ?? 0) / 10_000_000,
-                    lastPlayedAt: item.userData?.lastPlayedDate,
-                    dateAdded: item.dateCreated,
-                    isFavorite: item.userData?.isFavorite ?? false,
-                    isPlayable: kind == .game || (item.type.map {
-                        [BaseItemKind.audio, .episode, .movie, .musicVideo, .video].contains($0)
-                    } ?? false),
-                    imageURL: imageURL(for: item, serverURL: client.configuration.url)
-                )
-            }
+            guard requestGeneration == libraryRefreshGeneration, !Task.isCancelled else { return }
+            entries = serverItems.compactMap { mapEntry($0, serverURL: client.configuration.url) }
         } catch {
+            guard requestGeneration == libraryRefreshGeneration else { return }
             errorMessage = "Could not load items from Jellyfin: \(error.localizedDescription)"
         }
     }
 
+    func mapEntry(_ item: BaseItemDto, serverURL: URL) -> JellyfinLibraryEntry? {
+        guard let id = item.id, let title = item.name, let kind = mediaKind(for: item) else { return nil }
+        let creator = item.albumArtist
+            ?? item.artists?.joined(separator: ", ")
+            ?? item.seriesName
+            ?? item.album
+            ?? ""
+        let gameSystem = kind == .game
+            ? item.tags?.first { $0.caseInsensitiveCompare("JellyEmu") != .orderedSame }
+            : nil
+        return JellyfinLibraryEntry(
+            id: id,
+            title: title,
+            creator: creator,
+            kind: kind,
+            isAlbum: item.type == .musicAlbum,
+            isArtist: item.type == .musicArtist,
+            isPlaylist: item.type == .playlist,
+            isCollection: item.type == .boxSet,
+            gameSystem: gameSystem,
+            container: item.container,
+            pathExtension: item.path.map { URL(fileURLWithPath: $0).pathExtension.lowercased() },
+            overview: item.overview ?? "",
+            durationSeconds: Double(item.runTimeTicks ?? 0) / 10_000_000,
+            resumeSeconds: Double(item.userData?.playbackPositionTicks ?? 0) / 10_000_000,
+            readingProgression: readingProgression(for: id, kind: kind),
+            lastReadAt: lastReadAt(for: id, kind: kind),
+            lastPlayedAt: item.userData?.lastPlayedDate,
+            dateAdded: item.dateCreated,
+            isFavorite: item.userData?.isFavorite ?? false,
+            isPlayable: kind == .game || (item.type.map {
+                [BaseItemKind.audio, .episode, .movie, .musicVideo, .video].contains($0)
+            } ?? false),
+            imageURL: imageURL(for: item, serverURL: serverURL)
+        )
+    }
+
+    func items(in collection: JellyfinLibraryEntry) async throws -> [JellyfinLibraryEntry] {
+        guard collection.isCollection, let client, let userID else {
+            throw JellyfinProviderError.playbackUnavailable
+        }
+        let accountPartition = artworkCachePartition
+        let pageSize = 200
+        var startIndex = 0
+        var items: [JellyfinLibraryEntry] = []
+        var seenIDs = Set<String>()
+        while true {
+            guard accountPartition == artworkCachePartition, !Task.isCancelled else {
+                throw JellyfinProviderError.connectionChanged
+            }
+            let parameters = Paths.GetItemsParameters(
+                userID: userID,
+                startIndex: startIndex,
+                limit: pageSize,
+                isRecursive: false,
+                parentID: collection.id,
+                fields: [.tags, .path],
+                includeItemTypes: [.episode, .movie, .musicVideo, .video],
+                enableUserData: true,
+                imageTypeLimit: 1,
+                enableImageTypes: [.primary],
+                enableTotalRecordCount: true,
+                enableImages: true
+            )
+            let response = try await client.send(Paths.getItems(parameters: parameters))
+            guard accountPartition == artworkCachePartition, !Task.isCancelled else {
+                throw JellyfinProviderError.connectionChanged
+            }
+            let page = response.value.items ?? []
+            let oldCount = items.count
+            for item in page {
+                guard let id = item.id, seenIDs.insert(id).inserted,
+                      let mapped = mapEntry(item, serverURL: client.configuration.url) else { continue }
+                items.append(mapped)
+            }
+            startIndex += page.count
+            guard items.count > oldCount else { break }
+            guard page.count == pageSize,
+                  response.value.totalRecordCount.map({ startIndex < $0 }) ?? true else { break }
+        }
+        return items
+    }
     func tracks(in album: JellyfinLibraryEntry) async throws -> [JellyfinLibraryEntry] {
         guard (album.isAlbum || album.isPlaylist), let client, let userID else {
             throw JellyfinProviderError.playbackUnavailable
@@ -187,6 +286,7 @@ final class JellyfinProvider {
         let pageSize = 200
         var startIndex = 0
         var tracks: [JellyfinLibraryEntry] = []
+        var seenTrackIDs = Set<String>()
         while true {
             let parameters = Paths.GetItemsParameters(
                 userID: userID,
@@ -221,7 +321,7 @@ final class JellyfinProvider {
                 result = response.value
             }
             let page = result.items ?? []
-            tracks.append(contentsOf: page.compactMap { item in
+            let mappedPage = page.compactMap { item in
                 guard let id = item.id, let title = item.name else { return nil }
                 return JellyfinLibraryEntry(
                     id: id,
@@ -231,18 +331,26 @@ final class JellyfinProvider {
                     isAlbum: false,
                     isArtist: false,
                     isPlaylist: false,
+                    isCollection: false,
                     gameSystem: nil,
+                    container: item.container,
+                    pathExtension: item.path.map { URL(fileURLWithPath: $0).pathExtension.lowercased() },
                     overview: item.overview ?? "",
                     durationSeconds: Double(item.runTimeTicks ?? 0) / 10_000_000,
                     resumeSeconds: Double(item.userData?.playbackPositionTicks ?? 0) / 10_000_000,
+                    readingProgression: 0,
+                    lastReadAt: nil,
                     lastPlayedAt: item.userData?.lastPlayedDate,
                     dateAdded: item.dateCreated,
                     isFavorite: item.userData?.isFavorite ?? false,
                     isPlayable: true,
                     imageURL: imageURL(for: item, serverURL: client.configuration.url)
                 )
-            })
+            }
+            let newTracks = mappedPage.filter { seenTrackIDs.insert($0.id).inserted }
+            tracks.append(contentsOf: newTracks)
             startIndex += page.count
+            guard !newTracks.isEmpty else { break }
             guard page.count == pageSize,
                   result.totalRecordCount.map({ startIndex < $0 }) ?? true else { break }
         }
@@ -257,6 +365,7 @@ final class JellyfinProvider {
         let pageSize = 200
         var startIndex = 0
         var albums: [JellyfinLibraryEntry] = []
+        var seenAlbumIDs = Set<String>()
         while true {
             let parameters = Paths.GetItemsParameters(
                 userID: userID,
@@ -274,7 +383,7 @@ final class JellyfinProvider {
             )
             let response = try await client.send(Paths.getItems(parameters: parameters))
             let page = response.value.items ?? []
-            albums.append(contentsOf: page.compactMap { item in
+            let mappedPage = page.compactMap { item in
                 guard let id = item.id, let title = item.name else { return nil }
                 return JellyfinLibraryEntry(
                     id: id,
@@ -284,18 +393,26 @@ final class JellyfinProvider {
                     isAlbum: true,
                     isArtist: false,
                     isPlaylist: false,
+                    isCollection: false,
                     gameSystem: nil,
+                    container: item.container,
+                    pathExtension: item.path.map { URL(fileURLWithPath: $0).pathExtension.lowercased() },
                     overview: item.overview ?? "",
                     durationSeconds: Double(item.runTimeTicks ?? 0) / 10_000_000,
                     resumeSeconds: Double(item.userData?.playbackPositionTicks ?? 0) / 10_000_000,
+                    readingProgression: 0,
+                    lastReadAt: nil,
                     lastPlayedAt: item.userData?.lastPlayedDate,
                     dateAdded: item.dateCreated,
                     isFavorite: item.userData?.isFavorite ?? false,
                     isPlayable: false,
                     imageURL: imageURL(for: item, serverURL: client.configuration.url)
                 )
-            })
+            }
+            let newAlbums = mappedPage.filter { seenAlbumIDs.insert($0.id).inserted }
+            albums.append(contentsOf: newAlbums)
             startIndex += page.count
+            guard !newAlbums.isEmpty else { break }
             guard page.count == pageSize,
                   response.value.totalRecordCount.map({ startIndex < $0 }) ?? true else { break }
         }
@@ -303,17 +420,20 @@ final class JellyfinProvider {
     }
 
     func disconnect() async {
-        if let client {
-            try? await client.signOut()
-        }
+        libraryRefreshGeneration += 1
+        let clientToSignOut = client
         client = nil
         userID = nil
         accessToken = nil
+        artworkCachePartition = "signed-out"
         connectedServerName = nil
         entries = []
+        loadingOperationIDs.removeAll()
+        isLoading = false
         favoriteUpdatingIDs = []
         errorMessage = nil
         credentialStore.remove()
+        if let clientToSignOut { try? await clientToSignOut.signOut() }
     }
 
     func setFavorite(itemID: String, isFavorite: Bool) async {
@@ -344,9 +464,9 @@ final class JellyfinProvider {
         guard item.isPlayable, let client, let userID else {
             throw JellyfinProviderError.playbackUnavailable
         }
-        isLoading = true
+        let loadingOperationID = beginLoadingOperation()
         errorMessage = nil
-        defer { isLoading = false }
+        defer { endLoadingOperation(loadingOperationID) }
         let playbackInfoRequest = Paths.getPostedPlaybackInfo(
             itemID: item.id,
             parameters: .init(userID: userID),
@@ -416,6 +536,18 @@ final class JellyfinProvider {
         )
     }
 
+    private func beginLoadingOperation() -> UUID {
+        let operationID = UUID()
+        loadingOperationIDs.insert(operationID)
+        isLoading = true
+        return operationID
+    }
+
+    private func endLoadingOperation(_ operationID: UUID) {
+        loadingOperationIDs.remove(operationID)
+        isLoading = !loadingOperationIDs.isEmpty
+    }
+
     func gamePlayerConfiguration(for item: JellyfinLibraryEntry) -> JellyEmuGameConfiguration? {
         guard item.kind == .game,
               let userID,
@@ -428,6 +560,144 @@ final class JellyfinProvider {
         components.queryItems = [URLQueryItem(name: "userId", value: userID)]
         guard let playURL = components.url else { return nil }
         return JellyEmuGameConfiguration(itemID: item.id, userID: userID, accessToken: accessToken, playURL: playURL)
+    }
+
+    func cacheBookForReading(_ entry: JellyfinLibraryEntry) async throws -> JellyfinCachedBook {
+        guard entry.kind == .book, let fileExtension = entry.readableBookExtension else {
+            throw JellyfinProviderError.bookFormatUnavailable
+        }
+        guard let client, let userID else { throw JellyfinProviderError.serverDisconnected }
+        guard !bookDownloadIDs.contains(entry.id) else { throw JellyfinProviderError.bookDownloadInProgress }
+        bookDownloadIDs.insert(entry.id)
+        defer { bookDownloadIDs.remove(entry.id) }
+
+        let accountPartition = artworkCachePartition
+        let fileManager = FileManager.default
+        let directory = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("UnifiedMedia/JellyfinBooks", isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JellyfinBookCacheProtection.apply(to: directory, fileManager: fileManager)
+        let safeID = entry.id.unicodeScalars.map { scalar in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" ? String(scalar) : "_"
+        }.joined()
+        let fileName = "\(cacheIdentifier(accountPartition))-\(safeID).\(fileExtension)"
+        let destination = directory.appendingPathComponent(fileName)
+        let maximumBookSize: Int64 = 500 * 1_024 * 1_024
+
+        if let attributes = try? fileManager.attributesOfItem(atPath: destination.path),
+           let size = attributes[.size] as? NSNumber,
+           size.int64Value > 0, size.int64Value <= maximumBookSize {
+            try JellyfinBookCacheProtection.apply(to: destination, fileManager: fileManager)
+            return makeCachedBook(entry, fileName: fileName, fileExtension: fileExtension, fileURL: destination, userID: userID)
+        }
+        if fileManager.fileExists(atPath: destination.path) {
+            try fileManager.removeItem(at: destination)
+        }
+
+        let sizeLimitDelegate = SizeLimitedDownloadDelegate(maximumBytes: maximumBookSize)
+        let downloadedURL: URL
+        do {
+            let response = try await client.download(
+                for: Paths.getDownload(itemID: entry.id),
+                delegate: sizeLimitDelegate
+            )
+            downloadedURL = response.value
+        } catch {
+            if sizeLimitDelegate.didExceedLimit { throw JellyfinProviderError.bookTooLarge }
+            throw error
+        }
+        defer { try? fileManager.removeItem(at: downloadedURL) }
+        guard accountPartition == artworkCachePartition, !Task.isCancelled else {
+            throw JellyfinProviderError.connectionChanged
+        }
+        let attributes = try fileManager.attributesOfItem(atPath: downloadedURL.path)
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { throw JellyfinProviderError.emptyBookDownload }
+        guard size <= maximumBookSize, !sizeLimitDelegate.didExceedLimit else {
+            throw JellyfinProviderError.bookTooLarge
+        }
+        try fileManager.moveItem(at: downloadedURL, to: destination)
+        try JellyfinBookCacheProtection.apply(to: destination, fileManager: fileManager)
+
+        return makeCachedBook(entry, fileName: fileName, fileExtension: fileExtension, fileURL: destination, userID: userID)
+    }
+
+    func setBookReadingProgress(itemID: String, progression: Double) {
+        guard progression.isFinite else { return }
+        let boundedProgress = min(max(progression, 0), 1)
+        UserDefaults.standard.set(boundedProgress, forKey: "\(readerStateKey(itemID)).progression")
+        let lastReadAt = Date.now
+        UserDefaults.standard.set(lastReadAt, forKey: "\(readerStateKey(itemID)).lastOpenedAt")
+        guard let index = entries.firstIndex(where: { $0.id == itemID && $0.kind == .book }) else { return }
+        entries[index].readingProgression = boundedProgress
+        entries[index].lastReadAt = lastReadAt
+    }
+
+    private func readingProgression(for itemID: String, kind: MediaKind) -> Double {
+        guard kind == .book else { return 0 }
+        return UserDefaults.standard.double(forKey: "\(readerStateKey(itemID)).progression")
+    }
+
+    private func lastReadAt(for itemID: String, kind: MediaKind) -> Date? {
+        guard kind == .book else { return nil }
+        return UserDefaults.standard.object(forKey: "\(readerStateKey(itemID)).lastOpenedAt") as? Date
+    }
+
+    private func readerStateKey(_ itemID: String) -> String {
+        "\(client?.configuration.url.absoluteString ?? "")|\(userID ?? "")|\(itemID)"
+    }
+
+    private func makeCachedBook(
+        _ entry: JellyfinLibraryEntry,
+        fileName: String,
+        fileExtension: String,
+        fileURL: URL,
+        userID: String
+    ) -> JellyfinCachedBook {
+        let item = MediaLibraryRecord(
+            id: "jellyfin-book:\(entry.id)",
+            providerID: entry.id,
+            origin: "Jellyfin",
+            kind: .book,
+            title: entry.title,
+            creator: entry.creator,
+            fileName: fileName,
+            fileExtension: fileExtension,
+            addedAt: entry.dateAdded ?? .now
+        )
+        return JellyfinCachedBook(
+            item: item,
+            fileURL: fileURL,
+            persistenceKey: readerStateKey(entry.id)
+        )
+    }
+
+    private func cacheIdentifier(_ value: String) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1_099_511_628_211
+        }
+        return String(hash, radix: 16)
+    }
+
+    func artworkData(for url: URL) async -> Data? {
+        guard let client, let accessToken, userID != nil,
+              isSameServerOrigin(url, as: client.configuration.url) else { return nil }
+        let configuration = client.configuration
+        let fields = [
+            "DeviceId=\(configuration.deviceID)",
+            "Device=\(configuration.deviceName)",
+            "Client=\(configuration.client)",
+            "Version=\(configuration.version)",
+            "Token=\(accessToken)",
+        ]
+        let authorization = "MediaBrowser \(fields.joined(separator: ", "))"
+        return await ArtworkDataCache.shared.data(
+            for: url,
+            authorizationHeader: authorization,
+            cachePartition: artworkCachePartition
+        )
     }
 
     func reportPlaybackStarted(_ session: JellyfinPlaybackSession, positionSeconds: Double) async {
@@ -506,6 +776,10 @@ final class JellyfinProvider {
               let scheme = components.scheme?.lowercased(),
               ["http", "https"].contains(scheme),
               components.host != nil else { return nil }
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
         let basePath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         components.path = basePath.isEmpty ? "" : "/\(basePath)"
         return components.url
@@ -518,7 +792,7 @@ final class JellyfinProvider {
             return MediaKind.music
         case .audioBook, .book:
             return MediaKind.book
-        case .episode, .movie, .musicVideo, .video:
+        case .boxSet, .episode, .movie, .musicVideo, .video:
             return MediaKind.video
         default:
             return nil
@@ -542,9 +816,21 @@ final class JellyfinProvider {
             URLQueryItem(name: "maxWidth", value: "480"),
             URLQueryItem(name: "quality", value: "82"),
             URLQueryItem(name: "tag", value: item.imageTags?["Primary"]),
-            URLQueryItem(name: "api_key", value: accessToken),
         ]
         return components?.url
+    }
+
+    private func isSameServerOrigin(_ candidateURL: URL, as serverURL: URL) -> Bool {
+        guard let candidate = URLComponents(url: candidateURL, resolvingAgainstBaseURL: false),
+              let server = URLComponents(url: serverURL, resolvingAgainstBaseURL: false),
+              candidate.scheme?.caseInsensitiveCompare(server.scheme ?? "") == .orderedSame,
+              candidate.host?.caseInsensitiveCompare(server.host ?? "") == .orderedSame else { return false }
+        let candidatePort = candidate.port ?? (candidate.scheme?.lowercased() == "https" ? 443 : 80)
+        let serverPort = server.port ?? (server.scheme?.lowercased() == "https" ? 443 : 80)
+        guard candidatePort == serverPort else { return false }
+        let basePath = server.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let imagePath = candidate.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return basePath.isEmpty || imagePath == basePath || imagePath.hasPrefix(basePath + "/")
     }
 
     private var iosDeviceProfile: DeviceProfile {
@@ -663,6 +949,12 @@ private enum JellyfinProviderError: LocalizedError {
     case noMediaSource
     case transcodingUnavailable
     case invalidStreamURL
+    case serverDisconnected
+    case bookFormatUnavailable
+    case bookDownloadInProgress
+    case bookTooLarge
+    case emptyBookDownload
+    case connectionChanged
 
     var errorDescription: String? {
         switch self {
@@ -671,13 +963,25 @@ private enum JellyfinProviderError: LocalizedError {
         case let .secureStorage(status):
             "iOS could not securely save the server session (Keychain status \(status))."
         case .playbackUnavailable:
-            "This server item is not playable here. Music and video tracks can be played; books and albums are browse-only."
+            "This server item has no direct playback action. Open a supported EPUB, CBZ, or CBR book, or choose a track or album action."
         case .noMediaSource:
             "The Jellyfin server did not provide a playable media source for this item."
         case .transcodingUnavailable:
             "The Jellyfin server cannot play this source directly and did not provide a compatible HLS stream."
         case .invalidStreamURL:
             "The Jellyfin server returned an invalid stream address."
+        case .serverDisconnected:
+            "Connect to the Jellyfin server before opening this book."
+        case .bookFormatUnavailable:
+            "This server book is not an EPUB, CBZ, or CBR file that the app can open."
+        case .bookDownloadInProgress:
+            "This book is already being downloaded for reading."
+        case .bookTooLarge:
+            "This book is larger than the 500 MB reading-cache limit."
+        case .emptyBookDownload:
+            "The Jellyfin server returned an empty book file."
+        case .connectionChanged:
+            "The Jellyfin connection changed before the book finished downloading. Try again."
         }
     }
 }

@@ -16,10 +16,13 @@ final class PlaybackCoordinator {
     private(set) var errorMessage: String?
     private(set) var videoAudioTrackTitles: [String] = []
     private(set) var videoSubtitleTrackTitles: [String] = []
+    private(set) var externalSubtitleCues: [ExternalSubtitleCue] = []
+    private(set) var externalSubtitleDelaySeconds: Double = 0
     @ObservationIgnored private var remoteSession: JellyfinPlaybackSession?
     @ObservationIgnored private var remoteProvider: JellyfinProvider?
     @ObservationIgnored private var remoteQueue: [JellyfinLibraryEntry] = []
     @ObservationIgnored private var lastRemoteProgressReport = Date.distantPast
+    @ObservationIgnored private var remoteQueueRequestID = UUID()
     private var queue: [MediaLibraryRecord] = []
     private var queueIndex = 0
     @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
@@ -33,6 +36,14 @@ final class PlaybackCoordinator {
     var upcomingItems: [MediaLibraryRecord] {
         guard queueIndex + 1 < queue.count else { return [] }
         return Array(queue.dropFirst(queueIndex + 1))
+    }
+    var externalSubtitleText: String? {
+        guard currentItem?.kind == .video else { return nil }
+        return ExternalSubtitleTrack.text(
+            at: elapsedSeconds,
+            delaySeconds: externalSubtitleDelaySeconds,
+            in: externalSubtitleCues
+        )
     }
 
     init() {
@@ -59,7 +70,9 @@ final class PlaybackCoordinator {
             guard let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   AVAudioSession.RouteChangeReason(rawValue: reasonRaw) == .oldDeviceUnavailable else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.isPlaying else { return }
+                guard let self, self.currentItem != nil else { return }
+                self.shouldResumeAfterInterruption = false
+                guard self.isPlaying else { return }
                 self.player.pause(); self.isPlaying = false
             }
         })
@@ -82,6 +95,7 @@ final class PlaybackCoordinator {
 
     func play(_ item: MediaLibraryRecord, queue items: [MediaLibraryRecord] = [], startIndex: Int = 0) {
         guard item.kind == .music || item.kind == .video else { return }
+        invalidateRemoteQueueRequest()
         queue = items.isEmpty ? [item] : items
         queueIndex = min(max(startIndex, 0), queue.count - 1)
         remoteQueue = []
@@ -105,6 +119,7 @@ final class PlaybackCoordinator {
         startIndex: Int = 0
     ) {
         guard item.kind == .music || item.kind == .video else { return }
+        invalidateRemoteQueueRequest()
         endRemoteSession()
         queue = items.isEmpty ? [item] : items
         queueIndex = min(max(startIndex, 0), queue.count - 1)
@@ -131,7 +146,10 @@ final class PlaybackCoordinator {
             return false
         }
 
+        shouldResumeAfterInterruption = false
         currentItem = item
+        externalSubtitleCues = []
+        externalSubtitleDelaySeconds = 0
         item.lastOpenedAt = .now
         videoAudioGroup = nil
         videoSubtitleGroup = nil
@@ -157,6 +175,7 @@ final class PlaybackCoordinator {
 
     func togglePlayback() {
         guard currentItem != nil else { return }
+        shouldResumeAfterInterruption = false
         if isPlaying {
             player.pause()
             isPlaying = false
@@ -171,7 +190,7 @@ final class PlaybackCoordinator {
         guard !queue.isEmpty else { return }
         let nextIndex = (queueIndex + 1) % queue.count
         if !remoteQueue.isEmpty {
-            Task { await playRemoteQueueItem(at: nextIndex) }
+            requestRemoteQueueItem(at: nextIndex)
         } else {
             queueIndex = nextIndex
             play(queue[queueIndex], queue: queue, startIndex: queueIndex)
@@ -181,7 +200,7 @@ final class PlaybackCoordinator {
     func playQueuedItem(at index: Int) {
         guard queue.indices.contains(index) else { return }
         if !remoteQueue.isEmpty {
-            Task { await playRemoteQueueItem(at: index) }
+            requestRemoteQueueItem(at: index)
         } else {
             play(queue[index], queue: queue, startIndex: index)
         }
@@ -213,7 +232,7 @@ final class PlaybackCoordinator {
         guard queueIndex + 1 < queue.count else { stop(); return }
         let nextIndex = queueIndex + 1
         if !remoteQueue.isEmpty {
-            Task { await playRemoteQueueItem(at: nextIndex) }
+            requestRemoteQueueItem(at: nextIndex)
         } else {
             queueIndex = nextIndex
             play(queue[queueIndex], queue: queue, startIndex: queueIndex)
@@ -225,19 +244,28 @@ final class PlaybackCoordinator {
         if elapsedSeconds > 3 { seek(to: 0); return }
         let previousIndex = (queueIndex - 1 + queue.count) % queue.count
         if !remoteQueue.isEmpty {
-            Task { await playRemoteQueueItem(at: previousIndex) }
+            requestRemoteQueueItem(at: previousIndex)
         } else {
             queueIndex = previousIndex
             play(queue[queueIndex], queue: queue, startIndex: queueIndex)
         }
     }
 
-    private func playRemoteQueueItem(at index: Int) async {
+    private func requestRemoteQueueItem(at index: Int) {
         guard queue.indices.contains(index), remoteQueue.indices.contains(index),
               let provider = remoteProvider else { return }
+        let requestID = UUID()
+        remoteQueueRequestID = requestID
+        Task { await playRemoteQueueItem(at: index, requestID: requestID, provider: provider) }
+    }
+
+    private func playRemoteQueueItem(at index: Int, requestID: UUID, provider: JellyfinProvider) async {
+        guard remoteQueueRequestID == requestID, remoteProvider === provider,
+              queue.indices.contains(index), remoteQueue.indices.contains(index) else { return }
         let record = queue[index]
         do {
             let session = try await provider.preparePlayback(for: remoteQueue[index])
+            guard remoteQueueRequestID == requestID, remoteProvider === provider else { return }
             endRemoteSession()
             remoteProvider = provider
             remoteSession = session
@@ -249,6 +277,7 @@ final class PlaybackCoordinator {
             }
             Task { await provider.reportPlaybackStarted(session, positionSeconds: record.progressSeconds) }
         } catch {
+            guard remoteQueueRequestID == requestID, remoteProvider === provider else { return }
             provider.handlePlaybackFailure(error)
             errorMessage = "Could not start the next Jellyfin track: \(error.localizedDescription)"
         }
@@ -285,8 +314,30 @@ final class PlaybackCoordinator {
 
     func selectVideoSubtitleTrack(_ index: Int?) {
         guard let group = videoSubtitleGroup else { return }
+        externalSubtitleCues = []
         let option = index.flatMap { videoSubtitleOptions.indices.contains($0) ? videoSubtitleOptions[$0] : nil }
         player.currentItem?.select(option, in: group)
+    }
+
+    @discardableResult
+    func useExternalSubtitles(_ cues: [ExternalSubtitleCue], for itemID: String) -> Bool {
+        guard currentItem?.id == itemID, currentItem?.kind == .video else { return false }
+        externalSubtitleCues = cues
+        externalSubtitleDelaySeconds = 0
+        if let videoSubtitleGroup {
+            player.currentItem?.select(nil, in: videoSubtitleGroup)
+        }
+        return true
+    }
+
+    func clearExternalSubtitles() {
+        externalSubtitleCues = []
+        externalSubtitleDelaySeconds = 0
+    }
+
+    func adjustExternalSubtitleDelay(by seconds: Double) {
+        guard seconds.isFinite, !externalSubtitleCues.isEmpty else { return }
+        externalSubtitleDelaySeconds = min(10, max(-10, externalSubtitleDelaySeconds + seconds))
     }
 
     private func loadVideoTrackOptions(from asset: AVAsset, itemID: String) async {
@@ -302,6 +353,9 @@ final class PlaybackCoordinator {
         videoSubtitleOptions = subtitleGroup?.options ?? []
         videoAudioTrackTitles = videoAudioOptions.map(\.displayName)
         videoSubtitleTrackTitles = videoSubtitleOptions.map(\.displayName)
+        if !externalSubtitleCues.isEmpty, let subtitleGroup {
+            player.currentItem?.select(nil, in: subtitleGroup)
+        }
     }
 
     func refreshProgress() {
@@ -356,10 +410,13 @@ final class PlaybackCoordinator {
     }
 
     func stop() {
+        invalidateRemoteQueueRequest()
+        shouldResumeAfterInterruption = false
         endRemoteSession()
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentItem = nil
+        externalSubtitleCues = []
         isPlaying = false
         elapsedSeconds = 0
         durationSeconds = 0
@@ -373,7 +430,21 @@ final class PlaybackCoordinator {
         videoSubtitleOptions = []
         videoAudioTrackTitles = []
         videoSubtitleTrackTitles = []
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    func stopServerPlaybackBeforeDisconnect() async {
+        guard currentItem?.origin == "Jellyfin" else { return }
+        let session = remoteSession
+        let provider = remoteProvider
+        let position = elapsedSeconds
+        remoteSession = nil
+        remoteProvider = nil
+        stop()
+        if let session, let provider {
+            await provider.reportPlaybackStopped(session, positionSeconds: position)
+        }
     }
 
     private func endRemoteSession() {
@@ -382,6 +453,10 @@ final class PlaybackCoordinator {
         self.remoteSession = nil
         if remoteQueue.isEmpty { self.remoteProvider = nil }
         Task { await remoteProvider.reportPlaybackStopped(remoteSession, positionSeconds: position) }
+    }
+
+    private func invalidateRemoteQueueRequest() {
+        remoteQueueRequestID = UUID()
     }
 
     private func configureRemoteCommands() {
@@ -414,12 +489,19 @@ final class PlaybackCoordinator {
         }
     }
 
-    private func toggleToPlaying() { if !isPlaying { togglePlayback() } }
-    private func toggleToPaused() { if isPlaying { togglePlayback() } }
+    private func toggleToPlaying() {
+        shouldResumeAfterInterruption = false
+        if !isPlaying { togglePlayback() }
+    }
+
+    private func toggleToPaused() {
+        shouldResumeAfterInterruption = false
+        if isPlaying { togglePlayback() }
+    }
 
     private func updateNowPlayingInfo(refreshArtwork: Bool = false) {
         guard let currentItem else { return }
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        var info = refreshArtwork ? [:] : MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
         info.merge([
             MPMediaItemPropertyTitle: currentItem.title,
             MPMediaItemPropertyArtist: currentItem.creator,
@@ -428,9 +510,17 @@ final class PlaybackCoordinator {
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedSeconds,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]) { _, new in new }
-        if refreshArtwork, let url = currentItem.artworkURL, let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+
+        guard refreshArtwork, let url = currentItem.artworkURL else { return }
+        let itemID = currentItem.id
+        Task { [weak self] in
+            guard let data = await ArtworkDataCache.shared.data(for: url),
+                  let image = UIImage(data: data),
+                  let self, self.currentItem?.id == itemID else { return }
+            var updatedInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            updatedInfo[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = updatedInfo
+        }
     }
 }

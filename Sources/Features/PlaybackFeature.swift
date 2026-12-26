@@ -18,6 +18,11 @@ struct NowPlayingSheet: View {
                 if item.kind == .video {
                     VideoPlayer(player: playback.player)
                         .frame(height: 230).clipShape(RoundedRectangle(cornerRadius: 18))
+                        .overlay(alignment: .bottom) {
+                            if let subtitle = playback.externalSubtitleText {
+                                VideoCaptionOverlay(text: subtitle).padding(.bottom, 12)
+                            }
+                        }
                         .overlay(alignment: .topTrailing) {
                             Button { showingFullscreenVideo = true } label: {
                                 Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -86,31 +91,30 @@ struct NowPlayingSheet: View {
 
     @ViewBuilder
     private var videoTrackControls: some View {
-        if playback.videoAudioTrackTitles.count > 1 || !playback.videoSubtitleTrackTitles.isEmpty {
-            HStack(spacing: 10) {
-                if playback.videoAudioTrackTitles.count > 1 {
-                    Menu {
-                        ForEach(Array(playback.videoAudioTrackTitles.enumerated()), id: \.offset) { index, title in
-                            Button(title) { playback.selectVideoAudioTrack(index) }
-                        }
-                    } label: {
-                        Label("Audio", systemImage: "speaker.wave.2").font(.system(size: 11, weight: .semibold, design: .rounded))
+        HStack(spacing: 10) {
+            if playback.videoAudioTrackTitles.count > 1 {
+                Menu {
+                    ForEach(Array(playback.videoAudioTrackTitles.enumerated()), id: \.offset) { index, title in
+                        Button(title) { playback.selectVideoAudioTrack(index) }
                     }
+                } label: {
+                    Label("Audio", systemImage: "speaker.wave.2").font(.system(size: 11, weight: .semibold, design: .rounded))
                 }
-                if !playback.videoSubtitleTrackTitles.isEmpty {
-                    Menu {
-                        Button("Off") { playback.selectVideoSubtitleTrack(nil) }
-                        ForEach(Array(playback.videoSubtitleTrackTitles.enumerated()), id: \.offset) { index, title in
-                            Button(title) { playback.selectVideoSubtitleTrack(index) }
-                        }
-                    } label: {
-                        Label("Subtitles", systemImage: "captions.bubble").font(.system(size: 11, weight: .semibold, design: .rounded))
-                    }
-                }
-                Spacer()
             }
-            .foregroundStyle(MediaPalette.accent)
+            if !playback.videoSubtitleTrackTitles.isEmpty {
+                Menu {
+                    Button("Off") { playback.selectVideoSubtitleTrack(nil) }
+                    ForEach(Array(playback.videoSubtitleTrackTitles.enumerated()), id: \.offset) { index, title in
+                        Button(title) { playback.selectVideoSubtitleTrack(index) }
+                    }
+                } label: {
+                    Label("Subtitles", systemImage: "captions.bubble").font(.system(size: 11, weight: .semibold, design: .rounded))
+                }
+            }
+            ExternalSubtitleControls()
+            Spacer()
         }
+        .foregroundStyle(MediaPalette.accent)
     }
 }
 
@@ -121,7 +125,13 @@ struct FullScreenVideoPlayer: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            VideoPlayer(player: playback.player).ignoresSafeArea()
+            VideoPlayer(player: playback.player)
+                .ignoresSafeArea()
+                .overlay(alignment: .bottom) {
+                    if let subtitle = playback.externalSubtitleText {
+                        VideoCaptionOverlay(text: subtitle).padding(.bottom, 66)
+                    }
+                }
             VStack(spacing: 0) {
                 HStack(alignment: .top, spacing: 12) {
                     Button { dismiss() } label: {
@@ -179,7 +189,94 @@ struct FullScreenVideoPlayer: View {
                 }
                 .accessibilityLabel("Subtitle tracks")
             }
+            ExternalSubtitleControls(compact: true)
         }
+    }
+}
+
+private struct ExternalSubtitleControls: View {
+    @Environment(PlaybackCoordinator.self) private var playback
+    @State private var showingImporter = false
+    @State private var errorMessage: String?
+    var compact = false
+
+    var body: some View {
+        Menu {
+            Button("Load subtitle file", systemImage: "doc.badge.plus") { showingImporter = true }
+            if !playback.externalSubtitleCues.isEmpty {
+                Menu("Sync · \(subtitleDelayLabel)", systemImage: "clock") {
+                    Button("Earlier by 0.5 sec") { playback.adjustExternalSubtitleDelay(by: -0.5) }
+                    Button("Later by 0.5 sec") { playback.adjustExternalSubtitleDelay(by: 0.5) }
+                    Button("Reset sync", systemImage: "arrow.uturn.backward") {
+                        playback.adjustExternalSubtitleDelay(by: -playback.externalSubtitleDelaySeconds)
+                    }
+                    .disabled(playback.externalSubtitleDelaySeconds == 0)
+                }
+                Button("Turn off external subtitles", systemImage: "captions.bubble.slash") {
+                    playback.clearExternalSubtitles()
+                }
+            }
+        } label: {
+            if compact {
+                Image(systemName: "captions.bubble")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white).frame(width: 38, height: 38).background(.black.opacity(0.62), in: Circle())
+            } else {
+                Label(playback.externalSubtitleCues.isEmpty ? "Subtitles" : "External subtitles", systemImage: "captions.bubble")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+            }
+        }
+        .accessibilityLabel("External subtitle options")
+        .fileImporter(isPresented: $showingImporter, allowedContentTypes: ExternalSubtitleTrack.allowedContentTypes) { result in
+            switch result {
+            case .success(let url):
+                let requestedItemID = playback.currentItem?.id
+                Task {
+                    do {
+                        let cues = try await Task.detached(priority: .utility) {
+                            try ExternalSubtitleTrack.load(from: url)
+                        }.value
+                        guard let requestedItemID,
+                              playback.useExternalSubtitles(cues, for: requestedItemID) else {
+                            errorMessage = "Playback changed before the subtitle file finished loading. Select the file again for the current video."
+                            return
+                        }
+                        errorMessage = nil
+                    } catch {
+                        errorMessage = "Could not load subtitles: \(error.localizedDescription)"
+                    }
+                }
+            case .failure(let error):
+                errorMessage = "Could not open subtitle file: \(error.localizedDescription)"
+            }
+        }
+        .alert("Subtitle error", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
+
+    private var subtitleDelayLabel: String {
+        String(format: "%+.1f sec", playback.externalSubtitleDelaySeconds)
+    }
+}
+
+private struct VideoCaptionOverlay: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 17, weight: .semibold, design: .rounded))
+            .multilineTextAlignment(.center)
+            .foregroundStyle(.white)
+            .shadow(color: .black, radius: 2)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 9))
+            .padding(.horizontal, 22)
     }
 }
 

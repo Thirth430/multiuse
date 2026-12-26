@@ -12,7 +12,13 @@ enum LocalMediaImporter {
     static var allowedContentTypes: [UTType] {
         let gameTypes = ["nes", "gb", "gbc", "gba", "sfc", "smc", "n64", "z64", "nds", "gen", "md", "sms", "gg", "pce"]
             .compactMap { UTType(filenameExtension: $0) }
-        return [.audio, .movie, UTType(filenameExtension: "epub") ?? .data, UTType(filenameExtension: "cbz") ?? .data] + gameTypes
+        return [
+            .audio,
+            .movie,
+            UTType(filenameExtension: "epub") ?? .data,
+            UTType(filenameExtension: "cbz") ?? .data,
+            UTType(filenameExtension: "cbr") ?? .data,
+        ] + gameTypes
     }
 
     /// Copies selected documents into the app container so imports remain
@@ -125,7 +131,7 @@ enum LocalMediaImporter {
         switch pathExtension.lowercased() {
         case "mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "caf", "opus": .music
         case "mp4", "m4v", "mov": .video
-        case "epub", "cbz": .book
+        case "epub", "cbz", "cbr": .book
         case "nes", "gb", "gbc", "gba", "sfc", "smc", "n64", "z64", "nds", "gen", "md", "sms", "gg", "pce": .game
         default: nil
         }

@@ -20,26 +20,38 @@ private struct SavedReadingBookmark: Codable, Identifiable {
 @Observable
 private final class ReadiumReaderSession {
     var publication: Publication?
+    var cbrPages: [CBRArchivePage]?
     var tableOfContents: [ReadiumShared.Link] = []
     var errorMessage: String?
     var currentLocator: Locator?
 
     @ObservationIgnored fileprivate let item: MediaLibraryRecord
+    @ObservationIgnored fileprivate let fileURL: URL
+    @ObservationIgnored fileprivate let persistenceKey: String?
 
-    init(item: MediaLibraryRecord) {
+    init(item: MediaLibraryRecord, fileURL: URL? = nil, persistenceKey: String? = nil) {
         self.item = item
+        self.fileURL = fileURL ?? item.localURL
+        self.persistenceKey = persistenceKey
     }
 
     var bookmarks: [SavedReadingBookmark] {
-        guard let data = item.readingBookmarksData else { return [] }
+        let data = persistenceKey.flatMap { UserDefaults.standard.data(forKey: "\($0).bookmarks") }
+            ?? item.readingBookmarksData
+        guard let data else { return [] }
         return (try? JSONDecoder().decode([SavedReadingBookmark].self, from: data)) ?? []
     }
 
     func open() async {
-        guard publication == nil else { return }
+        guard publication == nil, cbrPages == nil else { return }
         errorMessage = nil
         do {
-            guard let fileURL = FileURL(url: item.localURL) else {
+            if fileURL.pathExtension.lowercased() == "cbr" {
+                cbrPages = try await CBRArchiveReader.pages(at: fileURL)
+                currentLocator = savedLocator
+                return
+            }
+            guard let fileURL = FileURL(url: self.fileURL) else {
                 throw ReaderError.invalidFileURL
             }
             let httpClient = DefaultHTTPClient()
@@ -65,11 +77,22 @@ private final class ReadiumReaderSession {
 
     func update(location: Locator) {
         currentLocator = location
-        item.readingLocatorJSON = try? location.jsonString()
-        if let progression = location.locations.totalProgression {
-            item.readingProgression = min(max(progression, 0), 1)
+        let locatorJSON = try? location.jsonString()
+        if let persistenceKey {
+            UserDefaults.standard.set(locatorJSON, forKey: "\(persistenceKey).locator")
+        } else {
+            item.readingLocatorJSON = locatorJSON
         }
-        item.lastOpenedAt = .now
+        if let progression = location.locations.totalProgression {
+            let boundedProgress = min(max(progression, 0), 1)
+            if let persistenceKey {
+                UserDefaults.standard.set(boundedProgress, forKey: "\(persistenceKey).progression")
+            } else {
+                item.readingProgression = boundedProgress
+            }
+        }
+        if persistenceKey == nil { item.lastOpenedAt = .now }
+        else if let persistenceKey { UserDefaults.standard.set(Date.now, forKey: "\(persistenceKey).lastOpenedAt") }
     }
 
     func addBookmark() {
@@ -84,7 +107,7 @@ private final class ReadiumReaderSession {
             ),
             at: 0
         )
-        item.readingBookmarksData = try? JSONEncoder().encode(saved)
+        saveBookmarks(saved)
     }
 
     func removeBookmarks(at offsets: IndexSet) {
@@ -92,7 +115,7 @@ private final class ReadiumReaderSession {
         for index in offsets.sorted(by: >) where saved.indices.contains(index) {
             saved.remove(at: index)
         }
-        item.readingBookmarksData = saved.isEmpty ? nil : try? JSONEncoder().encode(saved)
+        saveBookmarks(saved)
     }
 
     func locator(for bookmark: SavedReadingBookmark) -> Locator? {
@@ -100,8 +123,19 @@ private final class ReadiumReaderSession {
     }
 
     private var savedLocator: Locator? {
-        guard let json = item.readingLocatorJSON else { return nil }
+        let json = persistenceKey.flatMap { UserDefaults.standard.string(forKey: "\($0).locator") }
+            ?? item.readingLocatorJSON
+        guard let json else { return nil }
         return try? Locator(jsonString: json)
+    }
+
+    private func saveBookmarks(_ saved: [SavedReadingBookmark]) {
+        let data = saved.isEmpty ? nil : try? JSONEncoder().encode(saved)
+        if let persistenceKey {
+            UserDefaults.standard.set(data, forKey: "\(persistenceKey).bookmarks")
+        } else {
+            item.readingBookmarksData = data
+        }
     }
 
     private enum ReaderError: LocalizedError {
@@ -110,7 +144,7 @@ private final class ReadiumReaderSession {
 
         var errorDescription: String? {
             switch self {
-            case .invalidFileURL: "This book file could not be opened. Import it again and retry."
+            case .invalidFileURL: "This book file could not be opened. Download or import it again and retry."
             case .protectedPublication: "This publication is protected, and no compatible license is configured."
             }
         }
@@ -124,25 +158,47 @@ struct ReadiumBookReader: View {
     @State private var navigator: EPUBNavigatorViewController?
     @AppStorage("reader.fontChoice") private var fontChoice = "system"
     @AppStorage("reader.fontSize") private var fontSize = 100.0
+    @AppStorage("reader.colorTheme") private var readingThemeRawValue = "light"
     @State private var showingContents = false
     @State private var showingBookmarks = false
+    @State private var showingSearch = false
     @State private var comicNavigationRequest: Locator?
     @State private var navigationError: String?
+    private let onReadingProgressChange: ((Double) -> Void)?
 
-    init(item: MediaLibraryRecord) {
-        _session = State(initialValue: ReadiumReaderSession(item: item))
+    init(
+        item: MediaLibraryRecord,
+        fileURL: URL? = nil,
+        persistenceKey: String? = nil,
+        onReadingProgressChange: ((Double) -> Void)? = nil
+    ) {
+        _session = State(initialValue: ReadiumReaderSession(item: item, fileURL: fileURL, persistenceKey: persistenceKey))
+        self.onReadingProgressChange = onReadingProgressChange
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                if let publication = session.publication {
+                if let cbrPages = session.cbrPages {
+                    ComicPageReader(
+                        publication: nil,
+                        cbrFileURL: session.fileURL,
+                        cbrPages: cbrPages,
+                        item: session.item,
+                        initialLocation: session.currentLocator,
+                        navigationRequest: comicNavigationRequest,
+                        theme: readingTheme
+                    ) { updateReadingLocation($0) }
+                } else if let publication = session.publication {
                     if publication.conforms(to: .divina) {
-                        CBZComicReader(
+                        ComicPageReader(
                             publication: publication,
+                            cbrFileURL: nil,
+                            cbrPages: [],
                             item: session.item,
                             initialLocation: session.currentLocator,
-                            navigationRequest: comicNavigationRequest
+                            navigationRequest: comicNavigationRequest,
+                            theme: readingTheme
                         ) { updateReadingLocation($0) }
                     } else {
                         ReadiumNavigatorContainer(
@@ -150,6 +206,7 @@ struct ReadiumBookReader: View {
                             initialLocation: session.currentLocator,
                             fontFamily: selectedFontFamily,
                             fontSize: fontSize,
+                            theme: readingTheme,
                             onLocationChange: updateReadingLocation,
                             onError: { navigationError = $0.localizedDescription },
                             onReady: { navigator = $0 }
@@ -171,7 +228,7 @@ struct ReadiumBookReader: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .background(Color(uiColor: .systemBackground))
+            .background(readingTheme.backgroundColor.color)
             .navigationTitle("Reader")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -185,6 +242,12 @@ struct ReadiumBookReader: View {
                         }
                         .accessibilityLabel("Table of contents")
                     }
+                    if let publication = session.publication, publication.isSearchable, navigator != nil {
+                        Button { showingSearch = true } label: {
+                            Image(systemName: "magnifyingglass")
+                        }
+                        .accessibilityLabel("Search book")
+                    }
                     Menu {
                         Button("Add bookmark", systemImage: "bookmark") {
                             session.addBookmark()
@@ -197,6 +260,13 @@ struct ReadiumBookReader: View {
                                 Text("System serif").tag("system")
                                 Text("Fast Serif").tag("fast")
                             }
+                        }
+                        Picker("Page theme", selection: $readingThemeRawValue) {
+                            Text("Light").tag("light")
+                            Text("Sepia").tag("sepia")
+                            Text("Dark").tag("dark")
+                        }
+                        if session.publication?.conforms(to: .epub) == true {
                             Divider()
                             Button("Smaller text", systemImage: "textformat.size.smaller") { fontSize = max(80, fontSize - 10) }
                             Button("Larger text", systemImage: "textformat.size.larger") { fontSize = min(180, fontSize + 10) }
@@ -209,6 +279,13 @@ struct ReadiumBookReader: View {
             }
             .sheet(isPresented: $showingContents) { contentsSheet }
             .sheet(isPresented: $showingBookmarks) { bookmarksSheet }
+            .sheet(isPresented: $showingSearch) {
+                if let publication = session.publication, publication.isSearchable, let navigator {
+                    ReadiumSearchSheet(publication: publication) { locator in
+                        await navigator.go(to: locator)
+                    }
+                }
+            }
             .alert("Reader error", isPresented: Binding(
                 get: { navigationError != nil },
                 set: { if !$0 { navigationError = nil } }
@@ -219,6 +296,11 @@ struct ReadiumBookReader: View {
             }
         }
         .task { await session.open() }
+        .preferredColorScheme(readingTheme == .dark ? .dark : .light)
+    }
+
+    private var readingTheme: Theme {
+        Theme(rawValue: readingThemeRawValue) ?? .light
     }
 
     private var selectedFontFamily: FontFamily {
@@ -228,9 +310,13 @@ struct ReadiumBookReader: View {
     private func updateReadingLocation(_ location: Locator) {
         session.update(location: location)
         persistReadingState()
+        if let progression = location.locations.totalProgression {
+            onReadingProgressChange?(min(max(progression, 0), 1))
+        }
     }
 
     private func persistReadingState() {
+        guard session.persistenceKey == nil else { return }
         do { try modelContext.save() }
         catch { navigationError = "Your reading position or bookmarks could not be saved: \(error.localizedDescription)" }
     }
@@ -293,24 +379,172 @@ struct ReadiumBookReader: View {
     }
 }
 
-private struct CBZComicReader: View {
+private struct ReadiumSearchSheet: View {
+    @Environment(\.dismiss) private var dismiss
     let publication: Publication
+    let onSelect: (Locator) async -> Bool
+
+    @State private var query = ""
+    @State private var searchRequestID = 0
+    @State private var results: [Locator] = []
+    @State private var hasSearched = false
+    @State private var isSearching = false
+    @State private var isNavigating = false
+    @State private var searchError: String?
+
+    init(publication: Publication, onSelect: @escaping (Locator) async -> Bool) {
+        self.publication = publication
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isSearching {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Searching book…").font(.system(size: 13, design: .rounded)).foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(Array(results.enumerated()), id: \.offset) { _, locator in
+                    Button {
+                        Task {
+                            isNavigating = true
+                            let didNavigate = await onSelect(locator)
+                            isNavigating = false
+                            if didNavigate { dismiss() }
+                            else { searchError = "The reader could not open this match. Try another result." }
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(locator.title ?? "Search match")
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.primary).lineLimit(1)
+                            Text(snippet(for: locator))
+                                .font(.system(size: 12, design: .rounded))
+                                .foregroundStyle(.secondary).lineLimit(3)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open match in \(locator.title ?? "book")")
+                    .disabled(isNavigating)
+                }
+                if hasSearched && !isSearching && results.isEmpty && searchError == nil {
+                    ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try a different word or phrase."))
+                }
+                if let searchError {
+                    ContentUnavailableView("Search failed", systemImage: "exclamationmark.magnifyingglass", description: Text(searchError))
+                }
+                if !hasSearched && !isSearching {
+                    ContentUnavailableView("Search this book", systemImage: "text.magnifyingglass", description: Text("Enter a word or phrase to find it in this publication."))
+                }
+            }
+            .listStyle(.plain)
+            .searchable(text: $query, prompt: "Search this book")
+            .onSubmit(of: .search) { searchRequestID += 1 }
+            .navigationTitle("Search Book")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Search", systemImage: "magnifyingglass") { searchRequestID += 1 }
+                        .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSearching)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .task(id: searchRequestID) {
+            guard searchRequestID > 0 else { return }
+            await search(requestID: searchRequestID)
+        }
+    }
+
+    private func search(requestID: Int) async {
+        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedQuery.isEmpty else {
+            if searchRequestID == requestID {
+                results = []
+                hasSearched = false
+                isSearching = false
+                searchError = nil
+            }
+            return
+        }
+        results = []
+        searchError = nil
+        hasSearched = true
+        isSearching = true
+        defer {
+            if searchRequestID == requestID { isSearching = false }
+        }
+
+        switch await publication.search(query: normalizedQuery) {
+        case .failure(let error):
+            guard !Task.isCancelled, searchRequestID == requestID else { return }
+            searchError = error.localizedDescription
+        case .success(let iterator):
+            var matches: [Locator] = []
+            while !Task.isCancelled, searchRequestID == requestID {
+                switch await iterator.next() {
+                case .failure(let error):
+                    guard !Task.isCancelled, searchRequestID == requestID else { return }
+                    searchError = "Search stopped after \(matches.count) results: \(error.localizedDescription)"
+                    results = matches
+                    return
+                case .success(let page):
+                    guard !Task.isCancelled, searchRequestID == requestID else { return }
+                    guard let page else {
+                        results = matches
+                        return
+                    }
+                    matches.append(contentsOf: page.locators)
+                    results = matches
+                }
+            }
+        }
+    }
+
+    private func snippet(for locator: Locator) -> AttributedString {
+        let text = locator.text
+        var snippet = AttributedString()
+        if let before = text.before { snippet += AttributedString(before) }
+        if let highlight = text.highlight {
+            var emphasized = AttributedString(highlight)
+            emphasized.font = .body.bold()
+            snippet += emphasized
+        }
+        if let after = text.after { snippet += AttributedString(after) }
+        return snippet.characters.isEmpty ? AttributedString("No text preview available.") : snippet
+    }
+}
+
+private struct ComicPageReader: View {
+    private static let maximumPageSourceBytes: UInt64 = 128 * 1_024 * 1_024
+
+    let publication: Publication?
+    let cbrFileURL: URL?
+    let cbrPages: [CBRArchivePage]
     let item: MediaLibraryRecord
     let initialLocation: Locator?
     let navigationRequest: Locator?
+    let theme: Theme
     let onLocationChange: (Locator) -> Void
 
     @State private var pageIndex = 0
     @State private var pageImage: UIImage?
     @State private var errorMessage: String?
+    @State private var canRetryPage = true
     @State private var didRestoreLocation = false
     @State private var retryToken = 0
 
-    private var pages: [ReadiumShared.Link] { publication.readingOrder }
+    private var pages: [ReadiumShared.Link] { publication?.readingOrder ?? [] }
+    private var pageCount: Int { cbrFileURL == nil ? pages.count : cbrPages.count }
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            theme.backgroundColor.color.ignoresSafeArea()
             if let pageImage {
                 Image(uiImage: pageImage)
                     .resizable()
@@ -322,11 +556,15 @@ private struct CBZComicReader: View {
                 } description: {
                     Text(errorMessage)
                 } actions: {
-                    Button("Try again") { retryToken += 1 }
+                    if canRetryPage {
+                        Button("Try again") { retryToken += 1 }
+                    }
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(theme == .dark ? Color.white : Color.primary)
             } else {
-                ProgressView("Loading page…").tint(.white).foregroundStyle(.white)
+                ProgressView("Loading page…")
+                    .tint(theme == .dark ? Color.white : Color.black)
+                    .foregroundStyle(theme == .dark ? Color.white : Color.black)
             }
             VStack {
                 Spacer()
@@ -337,17 +575,17 @@ private struct CBZComicReader: View {
                     .accessibilityLabel("Previous page")
                     .disabled(pageIndex == 0)
                     Spacer()
-                    Text(pages.isEmpty ? "0 / 0" : "\(pageIndex + 1) / \(pages.count)")
+                    Text(pageCount == 0 ? "0 / 0" : "\(pageIndex + 1) / \(pageCount)")
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
                     Spacer()
-                    Button { pageIndex = min(pages.count - 1, pageIndex + 1) } label: {
+                    Button { pageIndex = min(pageCount - 1, pageIndex + 1) } label: {
                         Image(systemName: "chevron.right").frame(width: 46, height: 46)
                     }
                     .accessibilityLabel("Next page")
-                    .disabled(pageIndex >= pages.count - 1)
+                    .disabled(pageIndex >= pageCount - 1)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.white)
+                .foregroundStyle(theme == .dark ? Color.white : Color.black)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 .background(.ultraThinMaterial, in: Capsule())
@@ -365,10 +603,10 @@ private struct CBZComicReader: View {
         .task(id: "\(pageIndex)-\(retryToken)") { await loadCurrentPage() }
         .gesture(DragGesture(minimumDistance: 30).onEnded { value in
             let horizontal = value.translation.width
-            guard pages.indices.contains(pageIndex),
+            guard pageIndex >= 0, pageIndex < pageCount,
                   abs(horizontal) > abs(value.translation.height), abs(horizontal) > 40 else { return }
             if horizontal < 0 {
-                pageIndex = min(pages.count - 1, pageIndex + 1)
+                pageIndex = min(pageCount - 1, pageIndex + 1)
             } else {
                 pageIndex = max(0, pageIndex - 1)
             }
@@ -378,18 +616,43 @@ private struct CBZComicReader: View {
     @MainActor
     private func loadCurrentPage() async {
         let requestedPageIndex = pageIndex
-        guard pages.indices.contains(requestedPageIndex) else {
+        guard requestedPageIndex >= 0, requestedPageIndex < pageCount else {
             errorMessage = "This comic archive contains no readable image pages."
             return
         }
         pageImage = nil
         errorMessage = nil
+        canRetryPage = true
         do {
-            guard let resource = publication.get(pages[requestedPageIndex]) else {
-                throw ComicReaderError.missingPage
+            let data: Data
+            let href: AnyURL
+            let mediaType: MediaType
+            let title: String?
+            if let cbrFileURL {
+                let entry = cbrPages[requestedPageIndex]
+                data = try await CBRArchiveReader.page(at: cbrFileURL, entry: entry)
+                href = AnyURL(url: URL(string: "unifiedmedia-cbr://page/\(entry.index)")!)
+                mediaType = entry.mediaType
+                title = entry.filename
+            } else {
+                guard let publication, pages.indices.contains(requestedPageIndex),
+                      let resource = publication.get(pages[requestedPageIndex]) else {
+                    throw ComicReaderError.missingPage
+                }
+                let estimatedLength = await (try? resource.estimatedLength().get()).flatMap { $0 }
+                if let estimatedLength, estimatedLength > Self.maximumPageSourceBytes {
+                    throw ComicReaderError.pageTooLarge
+                }
+                data = try await resource.read().get()
+                guard let pageMediaType = pages[requestedPageIndex].mediaType else { throw ComicReaderError.unsupportedPage }
+                href = pages[requestedPageIndex].url()
+                mediaType = pageMediaType
+                title = pages[requestedPageIndex].title
             }
-            let data = try await resource.read().get()
             guard !Task.isCancelled, pageIndex == requestedPageIndex else { return }
+            guard UInt64(data.count) <= Self.maximumPageSourceBytes else {
+                throw ComicReaderError.pageTooLarge
+            }
             guard let imageSource = CGImageSourceCreateWithData(data as CFData, nil),
                   let image = CGImageSourceCreateThumbnailAtIndex(
                     imageSource,
@@ -403,12 +666,11 @@ private struct CBZComicReader: View {
                 throw ComicReaderError.unsupportedPage
             }
             pageImage = UIImage(cgImage: image)
-            guard let mediaType = pages[requestedPageIndex].mediaType else { throw ComicReaderError.unsupportedPage }
-            let progression = Double(requestedPageIndex) / Double(max(1, pages.count))
+            let progression = Double(requestedPageIndex + 1) / Double(max(1, pageCount))
             let locator = Locator(
-                href: pages[requestedPageIndex].url(),
+                href: href,
                 mediaType: mediaType,
-                title: pages[requestedPageIndex].title,
+                title: title,
                 locations: .init(totalProgression: progression, position: requestedPageIndex + 1)
             )
             item.readingLocatorJSON = try? locator.jsonString()
@@ -418,22 +680,30 @@ private struct CBZComicReader: View {
         } catch {
             guard !Task.isCancelled, pageIndex == requestedPageIndex else { return }
             errorMessage = error.localizedDescription
+            if cbrFileURL != nil || ((error as? ComicReaderError).map { $0 == .pageTooLarge } ?? false) {
+                canRetryPage = false
+            }
         }
     }
 
     private func restore(_ locator: Locator) {
-        if let index = pages.firstIndex(where: { $0.url().url.absoluteString == locator.href.url.absoluteString }) {
+        if cbrFileURL != nil {
+            guard let index = cbrPages.firstIndex(where: { "unifiedmedia-cbr://page/\($0.index)" == locator.href.string }) else { return }
+            pageIndex = index
+        } else if let index = pages.firstIndex(where: { $0.url().url.absoluteString == locator.href.url.absoluteString }) {
             pageIndex = index
         }
     }
 
-    private enum ComicReaderError: LocalizedError {
+    private enum ComicReaderError: LocalizedError, Equatable {
         case missingPage
+        case pageTooLarge
         case unsupportedPage
 
         var errorDescription: String? {
             switch self {
             case .missingPage: "Readium could not find this page in the archive."
+            case .pageTooLarge: "This comic page is too large to decode safely. Try a lower-resolution copy of the archive."
             case .unsupportedPage: "This comic page has no supported image type."
             }
         }
@@ -445,6 +715,7 @@ private struct ReadiumNavigatorContainer: UIViewControllerRepresentable {
     let initialLocation: Locator?
     let fontFamily: FontFamily
     let fontSize: Double
+    let theme: Theme
     let onLocationChange: (Locator) -> Void
     let onError: (NavigatorError) -> Void
     let onReady: (EPUBNavigatorViewController) -> Void
@@ -457,6 +728,7 @@ private struct ReadiumNavigatorContainer: UIViewControllerRepresentable {
         var preferences = EPUBPreferences()
         preferences.fontFamily = fontFamily
         preferences.fontSize = fontSize
+        preferences.theme = theme
         preferences.publisherStyles = false
 
         let config = EPUBNavigatorViewController.Configuration(
@@ -472,6 +744,9 @@ private struct ReadiumNavigatorContainer: UIViewControllerRepresentable {
             )
             controller.delegate = context.coordinator
             context.coordinator.navigator = controller
+            context.coordinator.appliedFontFamily = fontFamily
+            context.coordinator.appliedFontSize = fontSize
+            context.coordinator.appliedTheme = theme
             Task { @MainActor in onReady(controller) }
             return controller
         } catch {
@@ -497,15 +772,19 @@ private struct ReadiumNavigatorContainer: UIViewControllerRepresentable {
         context.coordinator.onError = onError
         context.coordinator.onReady = onReady
         guard let navigator = uiViewController as? EPUBNavigatorViewController else { return }
-        guard context.coordinator.appliedFontFamily != fontFamily || context.coordinator.appliedFontSize != fontSize else { return }
+        guard context.coordinator.appliedFontFamily != fontFamily
+                || context.coordinator.appliedFontSize != fontSize
+                || context.coordinator.appliedTheme != theme else { return }
 
         var preferences = EPUBPreferences()
         preferences.fontFamily = fontFamily
         preferences.fontSize = fontSize
+        preferences.theme = theme
         preferences.publisherStyles = false
         navigator.submitPreferences(preferences)
         context.coordinator.appliedFontFamily = fontFamily
         context.coordinator.appliedFontSize = fontSize
+        context.coordinator.appliedTheme = theme
     }
 
     private static var fastFontDeclarations: [AnyHTMLFontFamilyDeclaration] {
@@ -530,6 +809,7 @@ private struct ReadiumNavigatorContainer: UIViewControllerRepresentable {
         var onReady: (EPUBNavigatorViewController) -> Void
         var appliedFontFamily: FontFamily?
         var appliedFontSize: Double?
+        var appliedTheme: Theme?
 
         init(
             onLocationChange: @escaping (Locator) -> Void,

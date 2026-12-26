@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct RemoteArtwork: View {
+    @Environment(JellyfinProvider.self) private var jellyfin
     let kind: MediaKind
     let url: URL?
     @State private var image: UIImage?
@@ -16,9 +17,9 @@ struct RemoteArtwork: View {
                     .overlay(Image(systemName: kind.symbol).font(.system(size: 22, weight: .medium)).foregroundStyle(MediaPalette.accent))
             }
         }
-        .task(id: url) {
+        .task(id: "\(url?.absoluteString ?? "none")|\(jellyfin.artworkCachePartition)") {
             guard let url else { image = nil; return }
-            let data = await ArtworkDataCache.shared.data(for: url)
+            let data = await jellyfin.artworkData(for: url)
             guard !Task.isCancelled else { return }
             image = data.flatMap(UIImage.init(data:))
         }
@@ -83,7 +84,13 @@ struct JellyfinEntryDetailSheet: View {
     @State private var artistAlbums: [JellyfinLibraryEntry] = []
     @State private var isLoadingArtistAlbums = false
     @State private var artistAlbumsError: String?
+    @State private var collectionMembers: [JellyfinLibraryEntry] = []
+    @State private var isLoadingCollectionMembers = false
+    @State private var collectionMembersError: String?
     @State private var selectedArtistAlbum: JellyfinLibraryEntry?
+    @State private var isPreparingServerBook = false
+    @State private var cachedServerBook: JellyfinCachedBook?
+    @State private var serverBookError: String?
 
     private var isFavorite: Bool {
         jellyfin.entries.first(where: { $0.id == item.id })?.isFavorite ?? item.isFavorite
@@ -97,13 +104,14 @@ struct JellyfinEntryDetailSheet: View {
                         .frame(maxWidth: .infinity).frame(height: 220).clipShape(RoundedRectangle(cornerRadius: 20))
 
                     Text(item.title).font(.system(size: 25, weight: .bold, design: .rounded)).foregroundStyle(.white)
-                    Text([item.gameSystem ?? "", item.creator, item.kind.title, "Jellyfin"].filter { !$0.isEmpty }.joined(separator: " · "))
+                    Text([item.gameSystem ?? "", item.creator, item.isCollection ? "Collection" : item.kind.title, "Jellyfin"].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.system(size: 12, design: .rounded)).foregroundStyle(MediaPalette.muted)
                     if !item.overview.isEmpty {
                         Text(item.overview).font(.system(size: 14, design: .rounded)).foregroundStyle(.white.opacity(0.84))
                     }
                     if item.isAlbum || item.isPlaylist { albumTracksSection }
                     if item.isArtist { artistAlbumsSection }
+                    if item.isCollection { collectionMembersSection }
                     favoriteButton
                     if let error = jellyfin.errorMessage {
                         Text(error).font(.system(size: 12, design: .rounded)).foregroundStyle(.red)
@@ -124,10 +132,28 @@ struct JellyfinEntryDetailSheet: View {
                 onPlaybackStarted()
             }
         }
+        .sheet(item: $cachedServerBook) { book in
+            ReadiumBookReader(
+                item: book.item,
+                fileURL: book.fileURL,
+                persistenceKey: book.persistenceKey,
+                onReadingProgressChange: { progression in
+                    jellyfin.setBookReadingProgress(itemID: item.id, progression: progression)
+                }
+            )
+        }
         .fullScreenCover(isPresented: $showingGamePlayer) {
             if let gameConfiguration {
                 JellyEmuGamePlayer(configuration: gameConfiguration)
             }
+        }
+        .alert("Couldn’t open server book", isPresented: Binding(
+            get: { serverBookError != nil },
+            set: { if !$0 { serverBookError = nil } }
+        )) {
+            Button("OK", role: .cancel) { serverBookError = nil }
+        } message: {
+            Text(serverBookError ?? "")
         }
         .task(id: item.id) { await loadItemChildren() }
     }
@@ -207,6 +233,28 @@ struct JellyfinEntryDetailSheet: View {
         }
     }
 
+    @ViewBuilder
+    private var collectionMembersSection: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("Collection items").font(.system(size: 16, weight: .bold, design: .rounded)).foregroundStyle(.white)
+            if isLoadingCollectionMembers {
+                ProgressView("Loading collection…").tint(MediaPalette.accent)
+            } else if let collectionMembersError {
+                Text(collectionMembersError).font(.system(size: 12, design: .rounded)).foregroundStyle(.red)
+                Button("Try again") { Task { await loadCollectionMembers() } }
+                    .font(.system(size: 12, weight: .semibold, design: .rounded)).tint(MediaPalette.accent)
+            } else if collectionMembers.isEmpty {
+                Text("This collection has no available video items.").font(.system(size: 12, design: .rounded)).foregroundStyle(MediaPalette.muted)
+            } else {
+                ForEach(collectionMembers) { member in
+                    JellyfinEntryRow(item: member) {
+                        Task { await startPlayback(member) }
+                    }
+                    .disabled(!member.isPlayable || isStartingPlayback)
+                }
+            }
+        }
+    }
     private var favoriteButton: some View {
         Button {
             Task { await jellyfin.setFavorite(itemID: item.id, isFavorite: !isFavorite) }
@@ -248,13 +296,39 @@ struct JellyfinEntryDetailSheet: View {
                     .background(MediaPalette.accent, in: Capsule())
             }
             .disabled(isStartingPlayback)
+        } else if item.kind == .book, let fileExtension = item.readableBookExtension {
+            Button {
+                Task { await openServerBook() }
+            } label: {
+                Label(
+                    isPreparingServerBook ? "Preparing book…" : "Read \(fileExtension.uppercased()) book",
+                    systemImage: isPreparingServerBook ? "arrow.down.circle" : "book.open.fill"
+                )
+                .font(.system(size: 14, weight: .bold, design: .rounded))
+                .foregroundStyle(MediaPalette.background).frame(maxWidth: .infinity).padding(14)
+                .background(MediaPalette.accent, in: Capsule())
+            }
+            .disabled(isPreparingServerBook || jellyfin.bookDownloadIDs.contains(item.id))
+            Text("The book downloads to the app cache. Reading position and bookmarks stay on this device.")
+                .font(.system(size: 11, design: .rounded)).foregroundStyle(MediaPalette.muted)
         } else {
             Label(
-                item.isAlbum || item.isPlaylist ? "Choose a track above to play" : item.isArtist ? "Choose an album above to browse tracks" : item.kind == .book ? "Server books are browse-only here" : "This server item can’t be played here",
-                systemImage: item.isAlbum || item.isPlaylist ? "music.note.list" : item.isArtist ? "music.mic" : "info.circle"
+                item.isCollection ? "Choose an item below to open" : item.isAlbum || item.isPlaylist ? "Choose a track above to play" : item.isArtist ? "Choose an album above to browse tracks" : item.kind == .book ? "Only EPUB, CBZ, and CBR server books can be opened here" : "This server item can’t be played here",
+                systemImage: item.isCollection ? "square.stack" : item.isAlbum || item.isPlaylist ? "music.note.list" : item.isArtist ? "music.mic" : "info.circle"
             )
             .font(.system(size: 12, design: .rounded)).foregroundStyle(MediaPalette.muted)
             .padding(13).frame(maxWidth: .infinity, alignment: .leading).background(MediaPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    @MainActor
+    private func openServerBook() async {
+        isPreparingServerBook = true
+        defer { isPreparingServerBook = false }
+        do {
+            cachedServerBook = try await jellyfin.cacheBookForReading(item)
+        } catch {
+            serverBookError = error.localizedDescription
         }
     }
 
@@ -270,6 +344,19 @@ struct JellyfinEntryDetailSheet: View {
     }
 
     @MainActor
+    private func loadCollectionMembers() async {
+        guard !isLoadingCollectionMembers else { return }
+        isLoadingCollectionMembers = true
+        collectionMembersError = nil
+        collectionMembers = []
+        defer { isLoadingCollectionMembers = false }
+        do {
+            collectionMembers = try await jellyfin.items(in: item)
+        } catch {
+            collectionMembersError = "Could not load collection items: \(error.localizedDescription)"
+        }
+    }
+    @MainActor
     private func loadItemChildren() async {
         if item.isAlbum || item.isPlaylist {
             isLoadingAlbumTracks = true
@@ -280,6 +367,9 @@ struct JellyfinEntryDetailSheet: View {
             } catch {
                 albumTracksError = "Could not load album tracks: \(error.localizedDescription)"
             }
+        } else if item.isCollection {
+            await loadCollectionMembers()
+
         } else if item.isArtist {
             isLoadingArtistAlbums = true
             artistAlbumsError = nil
@@ -318,12 +408,12 @@ struct JellyfinEntryRow: View {
                 .frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 12))
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title).font(.system(size: 13, weight: .semibold, design: .rounded)).foregroundStyle(.white).lineLimit(1)
-                Text([item.gameSystem ?? "", item.creator, item.kind.title, "Jellyfin"].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([item.gameSystem ?? "", item.creator, item.isCollection ? "Collection" : item.kind.title, "Jellyfin"].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 10, design: .rounded)).foregroundStyle(MediaPalette.muted).lineLimit(1)
-                if showsProgress && item.durationSeconds > 0 {
-                    ProgressView(value: min(max(item.resumeSeconds / item.durationSeconds, 0), 1))
+                if showsProgress, let progress = progressValue {
+                    ProgressView(value: min(max(progress, 0), 1))
                         .tint(MediaPalette.accent)
-                        .accessibilityLabel("Playback progress")
+                        .accessibilityLabel(item.kind == .book ? "Reading progress" : "Playback progress")
                 }
             }
             Spacer()
@@ -333,5 +423,11 @@ struct JellyfinEntryRow: View {
             Image(systemName: "server.rack").font(.system(size: 11)).foregroundStyle(MediaPalette.muted)
         }
         .padding(9).background(MediaPalette.surface.opacity(0.72), in: RoundedRectangle(cornerRadius: 15))
+    }
+
+    private var progressValue: Double? {
+        if item.kind == .book { return item.readingProgression }
+        guard item.durationSeconds > 0 else { return nil }
+        return item.resumeSeconds / item.durationSeconds
     }
 }
